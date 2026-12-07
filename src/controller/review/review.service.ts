@@ -579,7 +579,17 @@ export class ReviewService implements OnModuleInit {
         {
           $lookup: {
             from: 'users',
-            let: { uid: '$userId' },
+            // Older reviews may store the reviewer as a string; match either.
+            let: {
+              uid: {
+                $convert: {
+                  input: '$userId',
+                  to: 'objectId',
+                  onError: null,
+                  onNull: null,
+                },
+              },
+            },
             pipeline: [
               { $match: { $expr: { $eq: ['$_id', '$$uid'] } } },
               { $project: { _id: 1, name: 1, phoneNumber: 1 } },
@@ -913,7 +923,17 @@ export class ReviewService implements OnModuleInit {
           {
             $lookup: {
               from: 'users',
-              let: { uid: '$userId' },
+              // Older reviews may store the reviewer as a string; match either.
+              let: {
+                uid: {
+                  $convert: {
+                    input: '$userId',
+                    to: 'objectId',
+                    onError: null,
+                    onNull: null,
+                  },
+                },
+              },
               pipeline: [
                 { $match: { $expr: { $eq: ['$_id', '$$uid'] } } },
                 { $project: { _id: 1, name: 1, phoneNumber: 1 } },
@@ -1126,7 +1146,17 @@ export class ReviewService implements OnModuleInit {
           {
             $lookup: {
               from: 'users',
-              let: { uid: '$userId' },
+              // Older reviews may store the reviewer as a string; match either.
+              let: {
+                uid: {
+                  $convert: {
+                    input: '$userId',
+                    to: 'objectId',
+                    onError: null,
+                    onNull: null,
+                  },
+                },
+              },
               pipeline: [
                 { $match: { $expr: { $eq: ['$_id', '$$uid'] } } },
                 { $project: { _id: 1, name: 1, phoneNumber: 1 } },
