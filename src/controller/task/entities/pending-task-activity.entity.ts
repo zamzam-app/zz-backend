@@ -1,10 +1,10 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { HydratedDocument } from 'mongoose';
+import { HydratedDocument, Schema as MongooseSchema } from 'mongoose';
 
 export type PendingTaskActivityDocument = HydratedDocument<PendingTaskActivity>;
 
 /**
- * A batched "New Activity" push that has not been sent yet.
+ * A batched task activity push that has not been sent yet.
  *
  * Comments and attachments on a task are collapsed into one push after a
  * short quiet period. The in-memory timer in `TaskEventService` sends it on
@@ -24,6 +24,13 @@ export class PendingTaskActivity {
   /** Users who performed the events; they are not notified. */
   @Prop({ type: [String], default: [] })
   actorIds: string[];
+
+  /**
+   * The most recent event, shown in the push: who did it, 'COMMENT' or the
+   * attachment type, and a comment's text.
+   */
+  @Prop({ type: MongooseSchema.Types.Mixed })
+  latest?: { actorId: string; kind: string; text?: string };
 
   /** When the batch is due to be sent (pushed back by each new event). */
   @Prop({ required: true, index: true })

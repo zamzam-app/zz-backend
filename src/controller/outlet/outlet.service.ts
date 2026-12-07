@@ -191,62 +191,7 @@ export class OutletService {
             },
           },
         },
-        {
-          $lookup: {
-            from: 'reviews',
-            let: { outletIdAsString: { $toString: '$_id' } },
-            pipeline: [
-              {
-                $match: {
-                  isDeleted: false,
-                  $expr: {
-                    $eq: [
-                      {
-                        $convert: {
-                          input: '$outletId',
-                          to: 'string',
-                          onError: '',
-                          onNull: '',
-                        },
-                      },
-                      '$$outletIdAsString',
-                    ],
-                  },
-                },
-              },
-              {
-                $group: {
-                  _id: null,
-                  totalFeedback: { $sum: 1 },
-                  avgOverallRating: { $avg: '$overallRating' },
-                },
-              },
-              {
-                $project: {
-                  _id: 0,
-                  totalFeedback: 1,
-                  rating: {
-                    $round: [{ $ifNull: ['$avgOverallRating', 0] }, 1],
-                  },
-                },
-              },
-            ],
-            as: '_reviewMetrics',
-          },
-        },
-        {
-          $addFields: {
-            rating: {
-              $ifNull: [{ $arrayElemAt: ['$_reviewMetrics.rating', 0] }, 0],
-            },
-            totalFeedback: {
-              $ifNull: [
-                { $arrayElemAt: ['$_reviewMetrics.totalFeedback', 0] },
-                0,
-              ],
-            },
-          },
-        },
+        ...this.reviewMetricsStages(),
         {
           $project: {
             _productsLookup: 0,
@@ -293,6 +238,71 @@ export class OutletService {
     }
   }
 
+  /**
+   * Adds `rating` (average overall rating, 1 decimal) and `totalFeedback`
+   * (number of reviews) to each outlet, counting non-deleted reviews.
+   */
+  private reviewMetricsStages(): PipelineStage.FacetPipelineStage[] {
+    return [
+      {
+        $lookup: {
+          from: 'reviews',
+          let: { outletIdAsString: { $toString: '$_id' } },
+          pipeline: [
+            {
+              $match: {
+                isDeleted: false,
+                $expr: {
+                  $eq: [
+                    {
+                      $convert: {
+                        input: '$outletId',
+                        to: 'string',
+                        onError: '',
+                        onNull: '',
+                      },
+                    },
+                    '$$outletIdAsString',
+                  ],
+                },
+              },
+            },
+            {
+              $group: {
+                _id: null,
+                totalFeedback: { $sum: 1 },
+                avgOverallRating: { $avg: '$overallRating' },
+              },
+            },
+            {
+              $project: {
+                _id: 0,
+                totalFeedback: 1,
+                rating: {
+                  $round: [{ $ifNull: ['$avgOverallRating', 0] }, 1],
+                },
+              },
+            },
+          ],
+          as: '_reviewMetrics',
+        },
+      },
+      {
+        $addFields: {
+          rating: {
+            $ifNull: [{ $arrayElemAt: ['$_reviewMetrics.rating', 0] }, 0],
+          },
+          totalFeedback: {
+            $ifNull: [
+              { $arrayElemAt: ['$_reviewMetrics.totalFeedback', 0] },
+              0,
+            ],
+          },
+        },
+      },
+    ];
+  }
+
   async findOne(id: string): Promise<Outlet> {
     const outlet = await this.outletModel
       .findOne({ _id: id, isDeleted: false })
@@ -301,6 +311,28 @@ export class OutletService {
       throw new NotFoundException(`Outlet with ID ${id} not found`);
     }
     return outlet;
+  }
+
+  /** One outlet with its review rating and count, as the outlet list has them. */
+  async findOneWithReviewMetrics(
+    id: string,
+  ): Promise<Outlet & { rating: number; totalFeedback: number }> {
+    const outlet = await this.findOne(id);
+    const [metrics] = await this.outletModel
+      .aggregate<{
+        rating: number;
+        totalFeedback: number;
+      }>([
+        { $match: { _id: (outlet as OutletDocument)._id } },
+        ...this.reviewMetricsStages(),
+        { $project: { _id: 0, rating: 1, totalFeedback: 1 } },
+      ])
+      .exec();
+    return {
+      ...(outlet as OutletDocument).toObject(),
+      rating: metrics?.rating ?? 0,
+      totalFeedback: metrics?.totalFeedback ?? 0,
+    };
   }
 
   async findByQrToken(qrToken: string): Promise<OutletByQrTokenResult> {

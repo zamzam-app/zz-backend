@@ -45,6 +45,29 @@ const NOTIFICATION_DEBOUNCE_MS = 3_000;
 const PENDING_ACTIVITY_RECOVERY_GRACE_MS = 15_000;
 const PENDING_ACTIVITY_RECOVERY_LIMIT = 100;
 
+/**
+ * What the push says about the latest event in a batch: a comment's text, or
+ * the kind of file that was attached.
+ */
+type ActivityPreview = {
+  actorId: string;
+  /** 'COMMENT' or an AttachmentType (IMAGE, VIDEO, AUDIO, FILE, DOCUMENT). */
+  kind: string;
+  text?: string;
+};
+
+/** Longest comment shown in a push body before it is cut short. */
+const PUSH_TEXT_MAX_LENGTH = 150;
+
+/** "x sent an y" wording per attachment type. */
+const ATTACHMENT_PHRASE: Record<string, string> = {
+  IMAGE: 'an image',
+  VIDEO: 'a video',
+  AUDIO: 'an audio',
+  FILE: 'a file',
+  DOCUMENT: 'a file',
+};
+
 type PendingNotification = {
   /** Node.js timer handle — cleared and reset on each new event. */
   timer: ReturnType<typeof setTimeout>;
@@ -54,6 +77,8 @@ type PendingNotification = {
   actorIds: Set<string>;
   /** True once the batch is also stored in `PendingTaskActivity`. */
   persisted: boolean;
+  /** The most recent event, shown in the push. */
+  latest: ActivityPreview;
 };
 
 export interface AppendEventResult {
@@ -300,7 +325,11 @@ export class TaskEventService implements OnApplicationBootstrap {
     //    (debounced per task to avoid notification spam)
     // --------------------------------------------------
     if (NOTIFIABLE_EVENT_TYPES.has(type)) {
-      this.scheduleNotification(updatedTask, actorId);
+      this.scheduleNotification(
+        updatedTask,
+        actorId,
+        this.toActivityPreview(type, data, actorId),
+      );
     }
 
     return { event, task: updatedTask };
@@ -321,9 +350,23 @@ export class TaskEventService implements OnApplicationBootstrap {
    * When the timer fires, `flushNotification` sends a single push with the
    * accumulated count.
    */
+  private toActivityPreview(
+    type: TaskEventType,
+    data: Record<string, unknown>,
+    actorId: Types.ObjectId,
+  ): ActivityPreview {
+    if (type === TaskEventType.COMMENTED) {
+      const text = typeof data.text === 'string' ? data.text.trim() : '';
+      return { actorId: actorId.toString(), kind: 'COMMENT', text };
+    }
+    const kind = typeof data.type === 'string' ? data.type : 'FILE';
+    return { actorId: actorId.toString(), kind };
+  }
+
   private scheduleNotification(
     task: TaskDocument,
     actorId: Types.ObjectId,
+    latest: ActivityPreview,
   ): void {
     const taskId = task._id.toString();
     const actor = actorId.toString();
@@ -341,6 +384,7 @@ export class TaskEventService implements OnApplicationBootstrap {
       existing.timer = timer;
       existing.eventCount += 1;
       existing.actorIds.add(actor);
+      existing.latest = latest;
       pending = existing;
     } else {
       pending = {
@@ -348,6 +392,7 @@ export class TaskEventService implements OnApplicationBootstrap {
         eventCount: 1,
         actorIds: new Set<string>([actor]),
         persisted: false,
+        latest,
       };
       this.pendingNotifications.set(taskId, pending);
     }
@@ -358,7 +403,10 @@ export class TaskEventService implements OnApplicationBootstrap {
         {
           $inc: { eventCount: 1 },
           $addToSet: { actorIds: actor },
-          $set: { flushAt: new Date(Date.now() + NOTIFICATION_DEBOUNCE_MS) },
+          $set: {
+            flushAt: new Date(Date.now() + NOTIFICATION_DEBOUNCE_MS),
+            latest,
+          },
           $setOnInsert: { taskId },
         },
         { upsert: true },
@@ -381,9 +429,8 @@ export class TaskEventService implements OnApplicationBootstrap {
    * The persisted record is claimed (deleted) first. Whoever deletes it
    * sends the push, so a recovering instance never sends it a second time.
    *
-   * Body varies by count:
-   *  - 1 event:  "New activity on task '[description]'."
-   *  - N events: "N new updates on task '[description]'."
+   * Title is the task; body is the latest event ("Name: text" or
+   * "Name sent an image"), with "(+N more)" when several were batched.
    */
   private async flushNotification(taskId: string): Promise<void> {
     const pending = this.pendingNotifications.get(taskId);
@@ -391,6 +438,7 @@ export class TaskEventService implements OnApplicationBootstrap {
 
     let eventCount = pending?.eventCount ?? 0;
     const actorIds = new Set(pending?.actorIds ?? []);
+    let latest = pending?.latest;
 
     try {
       const claimed = await this.pendingActivityModel
@@ -401,6 +449,7 @@ export class TaskEventService implements OnApplicationBootstrap {
       if (claimed) {
         eventCount = Math.max(eventCount, claimed.eventCount ?? 0);
         (claimed.actorIds ?? []).forEach((id) => actorIds.add(id));
+        latest = latest ?? claimed.latest;
       } else if (!pending || pending.persisted) {
         // Another instance (or the recovery cron) already sent this batch.
         return;
@@ -417,7 +466,7 @@ export class TaskEventService implements OnApplicationBootstrap {
     if (eventCount === 0) return;
 
     try {
-      await this.sendBatchedNotification(taskId, actorIds, eventCount);
+      await this.sendBatchedNotification(taskId, actorIds, eventCount, latest);
     } catch (err) {
       this.logger.error(
         `Failed to send batched notification for task ${taskId}`,
@@ -460,6 +509,7 @@ export class TaskEventService implements OnApplicationBootstrap {
             claimed.taskId,
             new Set(claimed.actorIds ?? []),
             claimed.eventCount ?? 1,
+            claimed.latest,
           );
         } catch (err) {
           this.logger.error(
@@ -486,6 +536,7 @@ export class TaskEventService implements OnApplicationBootstrap {
     taskId: string,
     actorIds: Set<string>,
     eventCount: number,
+    latest?: ActivityPreview,
   ): Promise<void> {
     const task = await this.taskModel
       .findOne({ _id: new Types.ObjectId(taskId), isDeleted: false })
@@ -509,15 +560,18 @@ export class TaskEventService implements OnApplicationBootstrap {
       return;
     }
 
+    // Title: the task itself. Body: the latest message ("Name: text") or
+    // "Name sent an image", plus how many more came with it.
+    const summary = latest
+      ? await this.describeActivity(latest)
+      : 'New activity';
     const body =
-      eventCount === 1
-        ? `New activity on task '${task.description}'.`
-        : `${eventCount} new updates on task '${task.description}'.`;
+      eventCount > 1 ? `${summary} (+${eventCount - 1} more)` : summary;
 
     try {
       const { tokenCount } = await this.notificationsService.sendPushToUsers(
         Array.from(recipientIdSet),
-        'New Activity',
+        this.truncate(task.description) || 'Task',
         body,
         { type: 'task', taskId: task._id.toString() },
       );
@@ -530,6 +584,31 @@ export class TaskEventService implements OnApplicationBootstrap {
     } catch (err) {
       this.logger.error('Failed to send push notification', err);
     }
+  }
+
+  /** "Name: text" for a comment, "Name sent an image" for an attachment. */
+  private async describeActivity(latest: ActivityPreview): Promise<string> {
+    let name = 'Someone';
+    try {
+      const user = await this.usersService.findOne(latest.actorId);
+      name = (user as { name?: string } | null)?.name?.trim() || name;
+    } catch {
+      // Fall back to "Someone"; the push is still worth sending.
+    }
+
+    if (latest.kind === 'COMMENT') {
+      return latest.text
+        ? `${name}: ${this.truncate(latest.text)}`
+        : `${name} sent a message`;
+    }
+    return `${name} sent ${ATTACHMENT_PHRASE[latest.kind] ?? 'a file'}`;
+  }
+
+  private truncate(text: string): string {
+    const oneLine = text.replace(/\s+/g, ' ').trim();
+    return oneLine.length > PUSH_TEXT_MAX_LENGTH
+      ? `${oneLine.slice(0, PUSH_TEXT_MAX_LENGTH - 1)}…`
+      : oneLine;
   }
 
   // ------------------------------------------------------------------

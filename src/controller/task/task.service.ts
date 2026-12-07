@@ -1141,12 +1141,25 @@ export class TaskService {
   }> {
     const baseAnd: Record<string, unknown>[] = [{ isDeleted: false }];
 
-    if (query.outletId) {
-      if (!Types.ObjectId.isValid(query.outletId)) {
+    // One outlet ID, or several separated by commas (the app's multi-select).
+    const outletIds = [
+      ...new Set(
+        (query.outletId ?? '')
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean),
+      ),
+    ];
+    if (outletIds.length > 0) {
+      if (outletIds.some((id) => !Types.ObjectId.isValid(id))) {
         throw new BadRequestException('Invalid outlet ID filter');
       }
-      await this.assertManagerOutletAccess(jwtUser, query.outletId);
-      baseAnd.push({ outletId: new Types.ObjectId(query.outletId) });
+      for (const id of outletIds) {
+        await this.assertManagerOutletAccess(jwtUser, id);
+      }
+      baseAnd.push({
+        outletId: { $in: outletIds.map((id) => new Types.ObjectId(id)) },
+      });
     } else if (jwtUser.role === UserRole.MANAGER) {
       const allowed = await this.managerOutletObjectIds(jwtUser.sub);
       const managerDefaultFilters = [
