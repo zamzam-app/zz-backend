@@ -135,10 +135,9 @@ export class OutletService {
             localField: 'outletType',
             foreignField: '_id',
             as: 'outletType',
-            pipeline: [
-              { $match: { isDeleted: false } },
-              { $project: { _id: 1, name: 1 } },
-            ],
+            // Deleted (retired) types are still shown on the outlets that use
+            // them; they are only hidden from the type picker.
+            pipeline: [{ $project: { _id: 1, name: 1 } }],
           },
         },
         {
@@ -316,22 +315,43 @@ export class OutletService {
   /** One outlet with its review rating and count, as the outlet list has them. */
   async findOneWithReviewMetrics(
     id: string,
-  ): Promise<Outlet & { rating: number; totalFeedback: number }> {
+  ): Promise<
+    Outlet & { rating: number; totalFeedback: number; outletTypeName?: string }
+  > {
     const outlet = await this.findOne(id);
     const [metrics] = await this.outletModel
       .aggregate<{
         rating: number;
         totalFeedback: number;
+        outletTypeName?: string;
       }>([
         { $match: { _id: (outlet as OutletDocument)._id } },
         ...this.reviewMetricsStages(),
-        { $project: { _id: 0, rating: 1, totalFeedback: 1 } },
+        // The type's name, even if the type has since been deleted (retired).
+        {
+          $lookup: {
+            from: 'outlettypes',
+            localField: 'outletType',
+            foreignField: '_id',
+            pipeline: [{ $project: { _id: 0, name: 1 } }],
+            as: '_outletType',
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            rating: 1,
+            totalFeedback: 1,
+            outletTypeName: { $arrayElemAt: ['$_outletType.name', 0] },
+          },
+        },
       ])
       .exec();
     return {
       ...(outlet as OutletDocument).toObject(),
       rating: metrics?.rating ?? 0,
       totalFeedback: metrics?.totalFeedback ?? 0,
+      outletTypeName: metrics?.outletTypeName,
     };
   }
 
