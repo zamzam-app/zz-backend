@@ -272,7 +272,8 @@ export class ReviewService implements OnModuleInit {
         await this.usersService.update(userId, profileUpdate);
       } catch (error) {
         const err = error as { code?: number };
-        if (err?.code === 11000) {
+        // usersService.update reports a duplicate as a ConflictException.
+        if (err?.code === 11000 || error instanceof ConflictException) {
           throw new BadRequestException(
             'This email is already linked to another account.',
           );
