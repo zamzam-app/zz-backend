@@ -9,6 +9,7 @@ import {
   IsString,
   IsBoolean,
   Max,
+  Matches,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -30,9 +31,14 @@ export class QueryTaskDto {
   @Max(100)
   limit?: number = 10;
 
-  @ApiPropertyOptional({ description: 'Filter by outlet ID' })
+  @ApiPropertyOptional({
+    description:
+      'Filter by outlet: one outlet ID, or several separated by commas',
+  })
   @IsOptional()
-  @IsMongoId()
+  @Matches(/^[0-9a-f]{24}(,[0-9a-f]{24})*$/i, {
+    message: 'outletId must be outlet IDs separated by commas',
+  })
   outletId?: string;
 
   @ApiPropertyOptional({ enum: TaskStatus })

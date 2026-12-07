@@ -176,7 +176,7 @@ Uses `node:20-alpine` with `corepack enable` for pnpm support.
 
 1. **Event-sourced tasks** — The task system uses append-only `TaskEvent` documents with optimistic concurrency (version field). All mutations go through `TaskEventService.appendEvent()`. The `Task` document is a read-model projected from events.
 
-2. **Debounced notifications** — Both task activity and complaint notifications are debounced (3s for tasks, 120s for complaints) to avoid notification spam. Both are also persisted to MongoDB to survive server restarts: complaints in `PendingComplaint`, task activity in `PendingTaskActivity` (sent by the `recoverPendingActivity` cron if a restart missed it).
+2. **Debounced notifications** — Both task activity and complaint notifications are debounced to avoid notification spam (tasks: 3s; complaints: the first is sent at once, further ones at that outlet within 120s are sent together). Both are also persisted to MongoDB to survive server restarts: complaints in `PendingComplaint`, task activity in `PendingTaskActivity` (sent by the `recoverPendingActivity` cron if a restart missed it).
 
 3. **Push token management** — Users have both a legacy `pushToken: string` field and a newer `pushTokens: UserPushToken[]` array. The `PushTokenService` manages both with backward-compat fallback. See `.agents/notification-system.md` for details.
 

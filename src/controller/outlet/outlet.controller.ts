@@ -63,7 +63,7 @@ export class OutletController {
   @Roles(UserRole.USER, UserRole.MANAGER, UserRole.ADMIN)
   @ApiOutletFindOne()
   findOne(@Param('id') id: string) {
-    return this.outletService.findOne(id);
+    return this.outletService.findOneWithReviewMetrics(id);
   }
 
   @Patch(':id')

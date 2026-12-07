@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   InternalServerErrorException,
   HttpException,
   UnauthorizedException,
@@ -249,6 +250,23 @@ export class UsersService {
       return updatedUser;
     } catch (error) {
       if (error instanceof HttpException) throw error;
+      // Email, phone number and username are unique across all accounts.
+      const dup = error as {
+        code?: number;
+        keyPattern?: Record<string, unknown>;
+      };
+      if (dup?.code === 11000) {
+        const field = Object.keys(dup.keyPattern ?? {})[0];
+        const label =
+          field === 'phoneNumber'
+            ? 'phone number'
+            : field === 'userName'
+              ? 'username'
+              : (field ?? 'value');
+        throw new ConflictException(
+          `This ${label} is already used by another account.`,
+        );
+      }
       throw new InternalServerErrorException(
         (error as Error)?.message ?? 'Failed to update user',
       );

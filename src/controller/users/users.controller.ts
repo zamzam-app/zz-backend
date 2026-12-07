@@ -35,6 +35,12 @@ import { JwtPayload } from '../auth/interfaces/auth.interfaces';
 /** Profile fields a non-admin may change on their own account. */
 const SELF_UPDATABLE_FIELDS = ['name', 'email', 'dob', 'gender'];
 
+/**
+ * Extra fields a manager may change on their own account (Profile & Settings).
+ * Customers can't change their phone here: it is their OTP-verified identity.
+ */
+const MANAGER_SELF_UPDATABLE_FIELDS = [...SELF_UPDATABLE_FIELDS, 'phoneNumber'];
+
 @ApiTags('users')
 @Controller('users')
 @ApiBearerAuth('JWT-auth')
@@ -107,8 +113,12 @@ export class UsersController {
       if (req.user.sub !== id) {
         throw new ForbiddenException('You can only update your own profile');
       }
+      const allowed =
+        req.user.role === UserRole.MANAGER
+          ? MANAGER_SELF_UPDATABLE_FIELDS
+          : SELF_UPDATABLE_FIELDS;
       const disallowed = Object.keys(updateUserDto).filter(
-        (key) => !SELF_UPDATABLE_FIELDS.includes(key),
+        (key) => !allowed.includes(key),
       );
       if (disallowed.length > 0) {
         throw new ForbiddenException(

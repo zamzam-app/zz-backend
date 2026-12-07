@@ -148,6 +148,10 @@ export class NotificationsService {
         body,
         data,
         sound: 'default',
+        // The Android channel the app creates ("Tasks & complaints", see
+        // zz-ios src/utils/notifications.ts). Without it Expo posts to its
+        // "Miscellaneous" fallback channel.
+        channelId: 'default',
         ...(badge !== undefined ? { badge } : {}),
       }));
 

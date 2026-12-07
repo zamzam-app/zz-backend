@@ -78,7 +78,14 @@ export type ReviewActor = { sub: string; role: UserRole };
 /** A star-rating question whose title starts with "Overall" must be answered. */
 const OVERALL_RATING_TITLE = /^overall\b/i;
 
+/**
+ * After a complaint push, further complaints at the same outlet within this
+ * window are collected into one follow-up push.
+ */
 const COMPLAINT_NOTIFICATION_DEBOUNCE_MS = 120_000;
+
+/** Reviews rated below this (and not complaints) are critical; same rule as the app. */
+const CRITICAL_RATING_BELOW = 2;
 
 type PendingComplaintNotification = {
   timer: ReturnType<typeof setTimeout>;
@@ -265,7 +272,8 @@ export class ReviewService implements OnModuleInit {
         await this.usersService.update(userId, profileUpdate);
       } catch (error) {
         const err = error as { code?: number };
-        if (err?.code === 11000) {
+        // usersService.update reports a duplicate as a ConflictException.
+        if (err?.code === 11000 || error instanceof ConflictException) {
           throw new BadRequestException(
             'This email is already linked to another account.',
           );
@@ -423,41 +431,47 @@ export class ReviewService implements OnModuleInit {
         );
       }
 
-      if (savedReview.isComplaint) {
-        // Best-effort: the review is already saved, so a notification
-        // failure must not turn this request into a 500.
+      // Complaints and critical (low-rated) reviews alert the admins and the
+      // outlet's managers. Best-effort: the review is already saved, so a
+      // notification failure must not turn this request into a 500.
+      const isCritical =
+        !savedReview.isComplaint &&
+        savedReview.overallRating < CRITICAL_RATING_BELOW;
+
+      if (savedReview.isComplaint || isCritical) {
         try {
-          // Find Admins
-          const admins = await this.userModel
-            .find(
-              {
-                role: UserRole.ADMIN,
-              },
-              '_id',
-            )
-            .lean();
+          const { outletName, userIds } = await this.getReviewAlertRecipients(
+            savedReview.outletId,
+          );
 
-          // Find Outlet Managers
-          const outlet = await this.outletModel.findById(savedReview.outletId);
-          const managerIds = outlet?.managerIds ?? [];
-
-          const userIdsToNotify = [
-            ...admins.map((a) => a._id.toString()),
-            ...managerIds.map((id) => id.toString()),
-          ];
-
-          if (userIdsToNotify.length > 0) {
-            const outletName = outlet?.name ?? 'an outlet';
-            this.scheduleComplaintNotification(
-              savedReview.outletId,
-              outletName,
-              [...new Set(userIdsToNotify)],
-              savedReview._id.toString(),
-            );
+          if (userIds.length > 0) {
+            if (savedReview.isComplaint) {
+              this.scheduleComplaintNotification(
+                savedReview.outletId,
+                outletName,
+                userIds,
+                savedReview._id.toString(),
+              );
+            } else {
+              void this.notificationsService
+                .sendPushToUsers(
+                  userIds,
+                  'Critical Review',
+                  `A customer at ${outletName} rated their visit ${savedReview.overallRating.toFixed(1)}★.`,
+                  // Same routing as a complaint: opens this review in the app.
+                  { type: 'complaint', reviewId: savedReview._id.toString() },
+                )
+                .catch((error) =>
+                  this.logger.error(
+                    'Failed to send push notification for critical review',
+                    error,
+                  ),
+                );
+            }
           }
         } catch (error) {
           this.logger.error(
-            'Failed to schedule push notification for new complaint',
+            'Failed to notify about a new complaint or critical review',
             error,
           );
         }
@@ -566,7 +580,17 @@ export class ReviewService implements OnModuleInit {
         {
           $lookup: {
             from: 'users',
-            let: { uid: '$userId' },
+            // Older reviews may store the reviewer as a string; match either.
+            let: {
+              uid: {
+                $convert: {
+                  input: '$userId',
+                  to: 'objectId',
+                  onError: null,
+                  onNull: null,
+                },
+              },
+            },
             pipeline: [
               { $match: { $expr: { $eq: ['$_id', '$$uid'] } } },
               { $project: { _id: 1, name: 1, phoneNumber: 1 } },
@@ -900,7 +924,17 @@ export class ReviewService implements OnModuleInit {
           {
             $lookup: {
               from: 'users',
-              let: { uid: '$userId' },
+              // Older reviews may store the reviewer as a string; match either.
+              let: {
+                uid: {
+                  $convert: {
+                    input: '$userId',
+                    to: 'objectId',
+                    onError: null,
+                    onNull: null,
+                  },
+                },
+              },
               pipeline: [
                 { $match: { $expr: { $eq: ['$_id', '$$uid'] } } },
                 { $project: { _id: 1, name: 1, phoneNumber: 1 } },
@@ -1113,7 +1147,17 @@ export class ReviewService implements OnModuleInit {
           {
             $lookup: {
               from: 'users',
-              let: { uid: '$userId' },
+              // Older reviews may store the reviewer as a string; match either.
+              let: {
+                uid: {
+                  $convert: {
+                    input: '$userId',
+                    to: 'objectId',
+                    onError: null,
+                    onNull: null,
+                  },
+                },
+              },
               pipeline: [
                 { $match: { $expr: { $eq: ['$_id', '$$uid'] } } },
                 { $project: { _id: 1, name: 1, phoneNumber: 1 } },
@@ -1635,6 +1679,29 @@ export class ReviewService implements OnModuleInit {
     };
   }
 
+  /** Admins plus the outlet's managers: who is alerted about a bad review. */
+  private async getReviewAlertRecipients(
+    outletId: string,
+  ): Promise<{ outletName: string; userIds: string[] }> {
+    const [admins, outlet] = await Promise.all([
+      this.userModel.find({ role: UserRole.ADMIN }, '_id').lean(),
+      this.outletModel.findById(outletId),
+    ]);
+    const userIds = [
+      ...admins.map((a) => a._id.toString()),
+      ...(outlet?.managerIds ?? []).map((id) => id.toString()),
+    ];
+    return {
+      outletName: outlet?.name ?? 'an outlet',
+      userIds: [...new Set(userIds)],
+    };
+  }
+
+  /**
+   * The first complaint at an outlet is pushed straight away. Complaints that
+   * follow within COMPLAINT_NOTIFICATION_DEBOUNCE_MS are collected and sent as
+   * one push when that window ends, so a burst does not flood phones.
+   */
   private scheduleComplaintNotification(
     outletId: string,
     outletName: string,
@@ -1643,15 +1710,8 @@ export class ReviewService implements OnModuleInit {
   ) {
     const existing = this.pendingComplaints.get(outletId);
 
-    const userIdSet = existing ? existing.userIds : new Set<string>();
-    userIds.forEach((id) => userIdSet.add(id));
-
-    const eventCount = (existing ? existing.eventCount : 0) + 1;
-
-    let timer = existing?.timer;
-
-    if (!timer) {
-      timer = setTimeout(() => {
+    const armTimer = () =>
+      setTimeout(() => {
         this.flushComplaintNotification(outletId).catch((error) => {
           this.logger.error(
             `Failed to flush batched complaint notifications for outlet ${outletId}`,
@@ -1659,10 +1719,34 @@ export class ReviewService implements OnModuleInit {
           );
         });
       }, COMPLAINT_NOTIFICATION_DEBOUNCE_MS);
+
+    if (!existing) {
+      void this.sendComplaintNotification(
+        outletId,
+        outletName,
+        userIds,
+        1,
+        reviewId,
+      );
+      // Open the batching window. Nothing is waiting to be sent yet, so it is
+      // not persisted.
+      this.pendingComplaints.set(outletId, {
+        timer: armTimer(),
+        eventCount: 0,
+        outletName,
+        userIds: new Set(),
+        reviewId,
+      });
+      return;
     }
 
+    const userIdSet = existing.userIds;
+    userIds.forEach((id) => userIdSet.add(id));
+
+    const eventCount = existing.eventCount + 1;
+
     this.pendingComplaints.set(outletId, {
-      timer,
+      timer: existing.timer,
       eventCount,
       outletName,
       userIds: userIdSet,
@@ -1711,8 +1795,25 @@ export class ReviewService implements OnModuleInit {
       });
 
     const { eventCount, outletName, userIds, reviewId } = pending;
-    if (userIds.size === 0) return;
+    // The window closed with no further complaints.
+    if (eventCount === 0 || userIds.size === 0) return;
 
+    await this.sendComplaintNotification(
+      outletId,
+      outletName,
+      Array.from(userIds),
+      eventCount,
+      reviewId,
+    );
+  }
+
+  private async sendComplaintNotification(
+    outletId: string,
+    outletName: string,
+    userIds: string[],
+    eventCount: number,
+    reviewId: string,
+  ) {
     const body =
       eventCount === 1
         ? `A customer at ${outletName} has raised a complaint.`
@@ -1722,7 +1823,7 @@ export class ReviewService implements OnModuleInit {
       // Resolve tokens now, not when the complaint arrived, so the current
       // devices of each recipient are used.
       const { tokenCount } = await this.notificationsService.sendPushToUsers(
-        Array.from(userIds),
+        userIds,
         'New Complaint',
         body,
         // A batch covers several complaints, so don't point at just one.
@@ -1733,10 +1834,10 @@ export class ReviewService implements OnModuleInit {
       if (tokenCount === 0) return;
 
       this.logger.log(
-        `Sent batched complaint notification (${eventCount} event(s)) for outlet ${outletId} to ${userIds.size} user(s).`,
+        `Sent complaint notification (${eventCount} event(s)) for outlet ${outletId} to ${userIds.length} user(s).`,
       );
     } catch (error) {
-      this.logger.error('Failed to send batched complaint notification', error);
+      this.logger.error('Failed to send complaint notification', error);
     }
   }
 }

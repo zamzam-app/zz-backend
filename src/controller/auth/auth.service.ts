@@ -4,6 +4,7 @@ import {
   HttpStatus,
   Injectable,
   UnauthorizedException,
+  ConflictException,
 } from '@nestjs/common';
 import { UsersService } from '../users/users.service';
 import { JwtService } from '@nestjs/jwt';
@@ -192,7 +193,8 @@ export class AuthService {
       userDoc = updated as unknown as UserDocument;
     } catch (error) {
       const err = error as { code?: number; message?: string };
-      if (err?.code === 11000) {
+      // usersService.update reports a duplicate as a ConflictException.
+      if (err?.code === 11000 || error instanceof ConflictException) {
         throw new UnauthorizedException(
           'This email is already linked to another account.',
         );
