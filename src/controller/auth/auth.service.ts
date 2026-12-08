@@ -267,6 +267,18 @@ export class AuthService {
       }
     } else if (email) {
       user = await this.usersService.findOneByEmail(email, true);
+      // The web login sends every identifier as `email`, but most staff
+      // accounts only have a userName (some of which look like emails).
+      if (!user && email.trim()) {
+        const { data, userPresent } =
+          await this.usersService.findUserByIdentifiers({
+            userName: email,
+            includePassword: true,
+          });
+        if (userPresent && data) {
+          user = data as UserDocument;
+        }
+      }
     } else if (name) {
       user = await this.usersService.findOneByName(name, true);
     }
